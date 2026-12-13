@@ -8,6 +8,26 @@ import { createSignal, onCleanup, onMount } from "solid-js"
 
 const ROUTE_NAME = "swarm-dashboard"
 
+// Ground truth for keymap `enabled` predicates: a signal flipped by the
+// Dashboard component's onMount/onCleanup instead of guessing the shape of
+// router.current(). A counter keeps it correct when a new instance mounts
+// before the old one's cleanup runs (hot reload / fast route switches).
+const [swarmMounted, setSwarmMounted] = createSignal(false)
+let swarmMountedCount = 0
+function acquireSwarmMounted() {
+  swarmMountedCount++
+  setSwarmMounted(true)
+}
+function releaseSwarmMounted() {
+  swarmMountedCount = Math.max(0, swarmMountedCount - 1)
+  setSwarmMounted(swarmMountedCount > 0)
+}
+
+// True while this plugin's own dialog is open. The dashboard keymap layer is
+// disabled meanwhile, so typing "s", "q", ... goes to the dialog instead of
+// triggering dashboard commands.
+const [swarmDialogOpen, setSwarmDialogOpen] = createSignal(false)
+
 function safeToast(ctx: any, message: string, variant?: string) {
   try {
     ctx?.ui?.toast?.show({ message, ...(variant ? { variant } : {}) })
@@ -20,31 +40,68 @@ function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }
 
-// Theme fg with a fallback: never pass an undefined fg to the renderer.
-// Only accept a plain color value (string/object); anything else (e.g. an
-// accessor function in some versions) would throw inside OpenTUI's render
-// effect, past the component try/catch.
-function fgOf(ctx: any) {
+// Theme color with a fallback: never pass an undefined/unknown fg to the
+// renderer. Accept ONLY strings, numbers and RGBA-like objects; unwrap
+// StatefulColor tokens via .base. An accessor or arbitrary object passed as
+// fg throws later inside OpenTUI's render effect, past any try/catch.
+function rgbaLike(v: any): boolean {
   try {
-    const v = ctx?.theme?.text?.base
-    // Accept ONLY string/number. An object/accessor token passed as
-    // fg can throw inside OpenTUI's render effect (past any try/catch).
-    if (typeof v === "string" && v) return v
-    if (typeof v === "number") return v
-    return "#ffffff"
+    return (
+      v !== null &&
+      typeof v === "object" &&
+      typeof v.r === "number" &&
+      typeof v.g === "number" &&
+      typeof v.b === "number" &&
+      typeof v.toInts === "function"
+    )
   } catch {
-    return "#ffffff"
+    return false
   }
 }
+
+function colorValue(v: any, depth = 0): any {
+  try {
+    if (depth > 3 || v === null || v === undefined) return undefined
+    if (typeof v === "string" && v) return v
+    if (typeof v === "number") return v
+    if (rgbaLike(v)) return v
+    if (typeof v === "object" && "base" in v) return colorValue(v.base, depth + 1)
+  } catch {
+    // fall through
+  }
+  return undefined
+}
+
+function colorOf(ctx: any, path: string, fallback: string): any {
+  try {
+    let cur: any = ctx?.theme
+    for (const key of path.split(".")) {
+      if (cur === null || cur === undefined) return fallback
+      cur = cur[key]
+    }
+    return colorValue(cur) ?? fallback
+  } catch {
+    return fallback
+  }
+}
+
+function fgOf(ctx: any) {
+  return colorOf(ctx, "text.base", "#ffffff")
+}
+
+// Text attribute bitmask (BOLD/DIM) without importing @opentui/core.
+const ATTR_BOLD = 1
 
 // Inter-component accessor for the mounted Dashboard, used by the row
 // navigation commands registered in setup() (keymap layers belong there,
 // not in the component render body).
 let dashboardCtl:
   | {
+      mounted: boolean
       next: () => void
       prev: () => void
-      open: () => void
+      open: () => boolean | void
+      exitToMain: () => boolean | void
       refresh: () => void
       toggleFilter: () => void
       goMain: () => void
@@ -136,7 +193,7 @@ function latestTimestamp(ctx: any, sessionID: string): number | undefined {
   }
 }
 
-// --- Live chat --------------------------------------------------------
+// --- Live chat ----------------------------------------------------------
 // Chat rows are computed imperatively (message.list for ONE selected
 // session, last-20 window sliced BEFORE extraction) and stored in a plain local
 // signal inside Dashboard. NEVER read from stores in a memo/render loop.
@@ -186,8 +243,24 @@ function contentText(content: any): string {
   }
 }
 
+// Harness messages such as <background-result kind="subagent" description="…">
+// are raw XML in the chat. Show a one-line summary instead (description, then
+// kind). Anything that is not a background result is returned unchanged.
+function summarizeBackgroundResult(text: string): string {
+  if (!text.startsWith("<background-result")) return text
+  try {
+    const head = text.slice(0, Math.min(text.length, 500))
+    const desc = /description="([^"]*)"/.exec(head)?.[1]
+    const kind = /kind="([^"]*)"/.exec(head)?.[1]
+    return `↩ ${desc || kind || "background result"}`
+  } catch {
+    return text
+  }
+}
+
 // Defensive text extraction: parts[].text, then content, then text fields.
-// Whitespace-collapsed, single line, capped at 160 chars. Never throws.
+// Whitespace-collapsed, single line, background-result XML summarized, capped
+// at 160 chars. Never throws.
 function messageTextOf(m: any): string {
   try {
     const raw =
@@ -200,7 +273,81 @@ function messageTextOf(m: any): string {
       (typeof m?.info?.text === "string" ? m.info.text : "")
     const collapsed = raw.replace(/\s+/g, " ").trim()
     if (!collapsed) return ""
-    return collapsed.length > 160 ? `${collapsed.slice(0, 159)}…` : collapsed
+    const summarized = summarizeBackgroundResult(collapsed)
+    return summarized.length > 160 ? `${summarized.slice(0, 159)}…` : summarized
+  } catch {
+    return ""
+  }
+}
+
+// One-line summary of a single non-text part. Tool parts carry no text, so a
+// running agent whose latest activity is a tool call previously extracted as
+// empty and the activity feed stayed on "(waiting for activity)".
+function partSummaryOf(p: any): string {
+  try {
+    if (!p || typeof p !== "object") return ""
+    const type = typeof p.type === "string" ? p.type : ""
+    const tool =
+      typeof p.tool === "string"
+        ? p.tool
+        : typeof p.toolName === "string"
+          ? p.toolName
+          : typeof p.name === "string"
+            ? p.name
+            : ""
+    if (type === "tool" || tool) {
+      const st = p.state
+      const status =
+        typeof st?.status === "string" ? st.status : typeof p.status === "string" ? p.status : ""
+      const title = typeof st?.title === "string" ? st.title : typeof p.title === "string" ? p.title : ""
+      const input = st?.input ?? p.input
+      const detail =
+        title ||
+        (typeof input?.description === "string" ? input.description : "") ||
+        (typeof input?.command === "string" ? input.command : "") ||
+        (typeof input?.filePath === "string" ? input.filePath : "") ||
+        (typeof input?.path === "string" ? input.path : "") ||
+        (typeof input?.pattern === "string" ? input.pattern : "") ||
+        (typeof input?.query === "string" ? input.query : "")
+      const bits = [tool || "tool", status, detail].filter(
+        (v): v is string => typeof v === "string" && v.length > 0,
+      )
+      return bits.join(" · ")
+    }
+    // Any other named non-text part (reasoning excluded: no useful summary).
+    if (type && type !== "text" && type !== "reasoning") return type
+  } catch {
+    // fall through
+  }
+  return ""
+}
+
+function partsSummary(parts: any): string {
+  try {
+    if (!Array.isArray(parts)) return ""
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const s = partSummaryOf(parts[i])
+      if (s) return s
+    }
+  } catch {
+    // fall through
+  }
+  return ""
+}
+
+// Best available one-line summary for a message: text first, then the latest
+// tool/part summary. V2 keeps parts in `content`; V1-style payloads use
+// parts/part. Used by both chat rows and the activity feed.
+function messageSummaryOf(m: any): string {
+  try {
+    return (
+      messageTextOf(m) ||
+      partsSummary(m?.parts) ||
+      partsSummary(m?.info?.parts) ||
+      partsSummary(m?.part) ||
+      partsSummary(m?.content) ||
+      partsSummary(m?.info?.content)
+    )
   } catch {
     return ""
   }
@@ -208,8 +355,16 @@ function messageTextOf(m: any): string {
 
 function normalizeRoleOf(m: any): string {
   try {
+    // V2 messages carry a top-level `type` ("assistant" | "user" | "system"
+    // | "shell" | ...); V1-style payloads carry role under info/role.
     const raw: any =
-      m?.info?.role ?? m?.role ?? m?.message?.role ?? m?.info?.author?.role ?? m?.author?.role
+      m?.info?.role ??
+      m?.role ??
+      m?.type ??
+      m?.info?.type ??
+      m?.message?.role ??
+      m?.info?.author?.role ??
+      m?.author?.role
     const s =
       typeof raw === "string"
         ? raw
@@ -218,8 +373,8 @@ function normalizeRoleOf(m: any): string {
           : ""
     const v = s.toLowerCase()
     if (/(user|human|you|prompt|person)/.test(v)) return "you"
-    if (/(system|developer)/.test(v)) return "system"
-    if (/(tool|function|plugin|mcp)/.test(v)) return "tool"
+    if (/(system|developer|synthetic|skill|compaction|idle)/.test(v)) return "system"
+    if (/(tool|function|plugin|mcp|shell)/.test(v)) return "tool"
     if (/(assistant|agent|model|ai|reasoning|thinking)/.test(v)) return "agent"
     // No usable role: a message carrying only non-text parts reads as tool.
     try {
@@ -251,7 +406,7 @@ function buildChatRows(ctx: any, sessionID: string, offset = 0, limit = 20): Cha
     const rows: ChatRow[] = []
     for (const m of tail) {
       try {
-        const text = messageTextOf(m)
+        const text = messageSummaryOf(m)
         if (!text) continue
         rows.push({ role: normalizeRoleOf(m), text })
       } catch {
@@ -301,9 +456,9 @@ interface FeedEntry {
   ts: number | undefined
 }
 
-// Latest text-bearing message for one session, scanned over the last 50
+// Latest summary-bearing message for one session, scanned over the last 50
 // raw messages only. Prefers max timestamp; falls back to the last
-// text-bearing message in the window when no timestamps are usable.
+// summary-bearing message in the window when no timestamps are usable.
 function latestFeedEntry(ctx: any, row: Row): FeedEntry | undefined {
   try {
     const list: any = ctx?.data?.session?.message?.list?.(row.id)
@@ -313,7 +468,7 @@ function latestFeedEntry(ctx: any, row: Row): FeedEntry | undefined {
     let last: FeedEntry | undefined
     for (const m of tail) {
       try {
-        const raw = messageTextOf(m)
+        const raw = messageSummaryOf(m)
         if (!raw) continue
         const text = raw.length > 72 ? `${raw.slice(0, 71)}…` : raw
         const entry: FeedEntry = { id: row.id, name: row.title, text, ts: msgTsOf(m) }
@@ -328,6 +483,41 @@ function latestFeedEntry(ctx: any, row: Row): FeedEntry | undefined {
   } catch {
     return undefined
   }
+}
+
+interface MdSeg {
+  text: string
+  bold?: boolean
+  italic?: boolean
+  code?: boolean
+}
+
+// Minimal inline-markdown splitter: **bold**, *italic*, `code`. The chat text
+// is rendered as styled spans (the host transform is not guaranteed for raw
+// markdown tokens), so this turns literal markers into segments. Never throws.
+function mdSegments(text: string): MdSeg[] {
+  const out: MdSeg[] = []
+  try {
+    const re = /(\*\*[^*]+\*\*|`[^`]+`|\*[^*\s][^*]*\*)/g
+    let last = 0
+    let m: RegExpExecArray | null
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) out.push({ text: text.slice(last, m.index) })
+      const tok = m[0]
+      if (tok.length > 4 && tok.startsWith("**") && tok.endsWith("**"))
+        out.push({ text: tok.slice(2, -2), bold: true })
+      else if (tok.length > 2 && tok.startsWith("`") && tok.endsWith("`"))
+        out.push({ text: tok.slice(1, -1), code: true })
+      else if (tok.length > 2 && tok.startsWith("*") && tok.endsWith("*"))
+        out.push({ text: tok.slice(1, -1), italic: true })
+      else out.push({ text: tok })
+      last = m.index + tok.length
+    }
+    if (last < text.length) out.push({ text: text.slice(last) })
+  } catch {
+    return [{ text }]
+  }
+  return out.length > 0 ? out : [{ text }]
 }
 
 // --- Live-event matching for data.listen (setup subscribes) --------------
@@ -413,7 +603,7 @@ function isChatEventFor(arg: any, selectedID: string | undefined): boolean {
   }
 }
 
-// Activity feed: same plausibility gate, matched against running
+// Feed: same plausibility gate, matched against running
 // descendant ids instead of the single selected session.
 function isActivityEventFor(arg: any, idsWanted: string[]): boolean {
   try {
@@ -580,43 +770,63 @@ function resolveMainID(ctx: any, anchor: string | undefined, rows: Row[]): strin
   }
 }
 
-function goToSession(ctx: any, sessionID: string) {
+function tryFocusTab(ctx: any, sessionID: string): boolean {
   try {
-    ctx?.ui?.router?.navigate?.({ type: "session", sessionID })
-  } catch (e) {
-    safeToast(ctx, `Swarm: could not open session (${errMsg(e)})`, "error")
-  }
-}
-
-function isThisRoute(ctx: any): boolean {
-  try {
-    const r: any = ctx?.ui?.router?.current?.()
-    if (!r) return false
-    if (typeof r.name === "string") return r.name === ROUTE_NAME
-    return r.type === "plugin"
+    // Documented (Routes/tabs): focus opens the tab when needed.
+    const r: any = ctx?.ui?.tabs?.focus?.(sessionID)
+    if (r && typeof r.catch === "function") r.catch(() => {})
+    else if (r && typeof r.then === "function") r.then(undefined, () => {})
+    return r !== false
   } catch {
     return false
   }
+}
+
+// Navigate to a session. router.navigate is the documented path; when session
+// tabs are enabled, focusing the tab is a second, independent way out of the
+// plugin page (it opens the tab when needed). Only report failure when both
+// are unavailable.
+function goToSession(ctx: any, sessionID: string): boolean {
+  let navigated = false
+  try {
+    ctx?.ui?.router?.navigate?.({ type: "session", sessionID })
+    navigated = true
+  } catch {
+    navigated = false
+  }
+  let focused = false
+  try {
+    if (ctx?.ui?.tabs?.enabled?.()) focused = tryFocusTab(ctx, sessionID)
+  } catch {
+    focused = false
+  }
+  if (!navigated && !focused) {
+    safeToast(
+      ctx,
+      `Swarm: could not open session ${sessionID.slice(0, 12)}… — press q/Esc`,
+      "error",
+    )
+  }
+  return navigated || focused
 }
 
 // Module-level snapshot for keymap nav (setup layer reads this).
 let lastRows: Row[] = []
 
 function Dashboard(props: { initialSessionID?: string }) {
-  // Pure-imperative snapshot, kept (a reactive render effect over
-  // ctx.data stores can black-screen past the body try/catch).
-  // Rows are a plain local snapshot with CACHED timestamps, computed on
-  // mount and on 'r' refresh only; 'a' filtering derives the visible list
-  // from that snapshot in memory. Selection is a plain ID. The ONLY
-  // signals in the render path are local: version (nav/filter/refresh)
-  // and frame (200ms animation). frame is used ONLY to pick the spinner
-  // char and re-derive age strings from cached ts.
+  // Pure-imperative snapshot: a reactive render effect over ctx.data stores
+  // black-screened past the body try/catch, so rows are a plain local snapshot
+  // with CACHED timestamps, computed on mount and on 'r' refresh only;
+  // 'a' filtering derives the visible list from that snapshot in memory.
+  // Selection is a plain ID. The ONLY signals in the render path are local:
+  // version (nav/filter/refresh) and frame (200ms animation). frame is used
+  // ONLY to pick the spinner char and re-derive age strings from cached ts.
   // Animation mechanism: ONE local frame signal bumped by an interval in
-  // onMount, cleared in onCleanup (+ disposed guard). Local — not a
-  // setup()/module signal — because onMount/onCleanup are safe here,
-  // the scope dies with the mounted component, and no
-  // route-gating poll is needed. The tick increments an integer only; it
-  // never calls session list/status/message APIs (no ctx.data reads).
+  // onMount, cleared in onCleanup (+ disposed guard). Local, not a
+  // setup()/module signal: onMount/onCleanup are proven safe, the scope dies
+  // with the mounted component, and no route-gating poll is needed. The tick
+  // increments an integer only; it never calls session list/status/message
+  // APIs (no ctx.data reads).
   try {
     const ctx: any = usePlugin() as any
     // Anchor captured once (plain var) for rows + main resolution.
@@ -641,18 +851,25 @@ function Dashboard(props: { initialSessionID?: string }) {
       snapshotRows = []
     }
     let showAll = false // active-only (running) by default
-    const visibleRows = (): Row[] =>
-      showAll ? snapshotRows : snapshotRows.filter((r) => r.status === "running")
-    lastRows = visibleRows()
-    // Selection is an ID (plain var), not an index into the filtered
-    // list — the main session may be idle (hidden by running-only) yet must
-    // still be the default chat selection and reachable via 'm'.
+    // Main/streamer session, resolved once from the snapshot. Selection is an
+    // ID (plain var), not an index into the filtered list.
     let mainID: string | undefined
     try {
       mainID = resolveMainID(ctx, anchorID, snapshotRows)
     } catch {
       mainID = snapshotRows[0]?.id
     }
+    // Running-only view still pins the main agent at the top, so the streamer
+    // is always visible without the 'm' shortcut (kept as a convenience).
+    const visibleRows = (): Row[] => {
+      if (showAll) return snapshotRows
+      const running = snapshotRows.filter((r) => r.status === "running")
+      if (!mainID) return running
+      const main = snapshotRows.find((r) => r.id === mainID)
+      if (!main) return running
+      return [main, ...running.filter((r) => r.id !== main.id)]
+    }
+    lastRows = visibleRows()
     let selID: string | undefined = mainID ?? visibleRows()[0]?.id
     // Chat scroll window: messages back from the latest (0 = latest 20).
     let chatOffset = 0
@@ -677,8 +894,9 @@ function Dashboard(props: { initialSessionID?: string }) {
     // Snapshot order preserved (the >8 sync cap takes the first 8 of these).
     const runningDescendants = (): Row[] =>
       snapshotRows.filter((r) => r.status === "running" && r.id !== mainID)
-    // NOTE: `disposed` is declared further below;
+    // NOTE: `disposed` is declared further below (existing pattern);
     // it is only read at call time (mount/keypress/timer), after init.
+    let chatFollowUp = false
     const refreshChatRows = (syncOnce: boolean) => {
       try {
         if (disposed) return
@@ -687,17 +905,37 @@ function Dashboard(props: { initialSessionID?: string }) {
           setChatRows([])
           return
         }
+        let syncP: any
         if (syncOnce) {
           // At most one sync per refresh, fire-and-forget.
           try {
-            const p: any = ctx?.data?.session?.message?.sync?.(id)
-            if (p && typeof p.catch === "function") p.catch(() => {})
-            else if (p && typeof p.then === "function") p.then(undefined, () => {})
+            syncP = ctx?.data?.session?.message?.sync?.(id)
+            if (syncP && typeof syncP.catch === "function") syncP.catch(() => {})
+            else if (syncP && typeof syncP.then === "function") syncP.then(undefined, () => {})
           } catch {
             // sync is best-effort; list below still runs
           }
         }
-        setChatRows(buildChatRows(ctx, id, chatOffset, 20))
+        const built = buildChatRows(ctx, id, chatOffset, 20)
+        setChatRows(built)
+        // Also bump the local render signal: a data-only update (timer/event
+        // path) must repaint even where signal writes alone are not flushed.
+        bump()
+        // sync resolves after the cache is warm: when the immediate read is
+        // empty, re-read ONCE on settle (no extra timer, no loop).
+        if (syncP && !chatFollowUp && built.length === 0 && typeof syncP.then === "function") {
+          chatFollowUp = true
+          const settle = () => {
+            chatFollowUp = false
+            if (disposed) return
+            try {
+              refreshChatRows(false)
+            } catch {
+              // a follow-up read must never throw
+            }
+          }
+          syncP.then(settle, settle)
+        }
       } catch {
         try {
           setChatRows([])
@@ -706,20 +944,25 @@ function Dashboard(props: { initialSessionID?: string }) {
         }
       }
     }
-    // Activity feed: latest message per running descendant.
+    // Activity feed: latest summary per running descendant.
     // CAP: at most the first 8 running descendants (snapshot order) are
     // synced/considered per refresh — each at most once per throttle tick
     // (skipID = the selected session, already synced by refreshChatRows
-    // in the same tick, is not synced twice).
+    // in the same tick, is not synced twice). message.sync resolves after the
+    // cache is warm, so when the immediate read finds nothing we do ONE
+    // non-syncing re-read when that sync settles (no extra timer, no loop).
+    let feedFollowUp = false
     const refreshFeed = (syncOnce: boolean, skipSyncID?: string) => {
       try {
         if (disposed) return
         const targets = runningDescendants().slice(0, 8)
+        let firstSync: any
         if (syncOnce) {
           for (const r of targets) {
             if (r.id === skipSyncID) continue
             try {
               const p: any = ctx?.data?.session?.message?.sync?.(r.id)
+              if (!firstSync && p && typeof p.then === "function") firstSync = p
               if (p && typeof p.catch === "function") p.catch(() => {})
               else if (p && typeof p.then === "function") p.then(undefined, () => {})
             } catch {
@@ -738,6 +981,20 @@ function Dashboard(props: { initialSessionID?: string }) {
         }
         entries.sort((a, b) => (b.ts ?? -1) - (a.ts ?? -1))
         setFeedRows(entries.slice(0, 8))
+        bump()
+        if (firstSync && !feedFollowUp && entries.length === 0) {
+          feedFollowUp = true
+          const settle = () => {
+            feedFollowUp = false
+            if (disposed) return
+            try {
+              refreshFeed(false)
+            } catch {
+              // a follow-up read must never throw
+            }
+          }
+          firstSync.then(settle, settle)
+        }
       } catch {
         try {
           setFeedRows([])
@@ -793,11 +1050,38 @@ function Dashboard(props: { initialSessionID?: string }) {
       }
     }
     const ctl = {
+      mounted: false,
       next: () => moveSel(1),
       prev: () => moveSel(-1),
-      open: () => {
-        const id = selectedID() ?? lastRows[0]?.id
+      open: (): boolean | void => {
+        // While our dialog is open, Enter belongs to the dialog.
+        if (swarmDialogOpen()) return false
+        const id = selectedID() ?? mainID ?? anchorID ?? lastRows[0]?.id
         if (id) goToSession(ctx, id)
+        else safeToast(ctx, "Swarm: no session selected", "warning")
+      },
+      // Guaranteed exit: Esc/q return to the anchor/main session regardless
+      // of the current selection or filter state. Last resort is home, so the
+      // plugin page is always left.
+      exitToMain: (): boolean | void => {
+        if (swarmDialogOpen()) return false
+        try {
+          mainID = resolveMainID(ctx, anchorID, snapshotRows) ?? mainID
+          const target = mainID ?? anchorID ?? selectedID()
+          if (target) {
+            goToSession(ctx, target)
+            return
+          }
+          try {
+            ctx?.ui?.router?.navigate?.({ type: "home" })
+            return
+          } catch {
+            // fall through to the toast
+          }
+          safeToast(ctx, "Swarm: no main session to return to", "warning")
+        } catch (e) {
+          safeToast(ctx, `Swarm: could not exit (${errMsg(e)})`, "error")
+        }
       },
       refresh: () => {
         try {
@@ -873,7 +1157,7 @@ function Dashboard(props: { initialSessionID?: string }) {
       // the dialog closing. Errors toast; nothing throws.
       sendPrompt: async (): Promise<void> => {
         try {
-          if (disposed) return
+          if (disposed || swarmDialogOpen()) return
           const id = selectedID()
           if (!id) {
             safeToast(ctx, "Swarm: no session selected to message", "warning")
@@ -884,10 +1168,16 @@ function Dashboard(props: { initialSessionID?: string }) {
             return
           }
           const name = selectedRow()?.title ?? id
-          const draft: any = await ctx.ui.dialog.prompt({
-            title: `Message ${name.slice(0, 40)}`,
-            placeholder: "Type a message, Enter to send…",
-          })
+          setSwarmDialogOpen(true)
+          let draft: any
+          try {
+            draft = await ctx.ui.dialog.prompt({
+              title: `Message ${name.slice(0, 40)}`,
+              placeholder: "Type a message, Enter to send…",
+            })
+          } finally {
+            setSwarmDialogOpen(false)
+          }
           const text =
             typeof draft === "string"
               ? draft.trim()
@@ -929,6 +1219,9 @@ function Dashboard(props: { initialSessionID?: string }) {
     let timer: ReturnType<typeof setInterval> | undefined
     let disposed = false
     onMount(() => {
+      // Ground truth for the keymap layer: enabled exactly while mounted.
+      ctl.mounted = true
+      acquireSwarmMounted()
       try {
         timer = setInterval(() => {
           if (disposed) {
@@ -955,6 +1248,8 @@ function Dashboard(props: { initialSessionID?: string }) {
     })
     onCleanup(() => {
       disposed = true
+      ctl.mounted = false
+      releaseSwarmMounted()
       if (timer !== undefined) {
         clearInterval(timer)
         timer = undefined
@@ -966,6 +1261,20 @@ function Dashboard(props: { initialSessionID?: string }) {
       if (dashboardCtl === ctl) dashboardCtl = undefined
     })
     const fg = fgOf(ctx)
+    // Livestream palette: plain, renderer-safe colors resolved ONCE here
+    // (never inside a render thunk). Every token has its own fallback, so an
+    // older or partial theme can never break rendering.
+    const C = {
+      text: fg,
+      muted: colorOf(ctx, "text.muted", "#9ca3af"),
+      faint: colorOf(ctx, "text.faint", "#6b7280"),
+      live: colorOf(ctx, "text.feedback.error.base", "#ef4444"),
+      ok: colorOf(ctx, "text.feedback.success.base", "#22c55e"),
+      warn: colorOf(ctx, "text.feedback.warning.base", "#f59e0b"),
+      info: colorOf(ctx, "text.feedback.info.base", "#38bdf8"),
+      border: colorOf(ctx, "border.base", "#4b5563"),
+      raised: colorOf(ctx, "background.raised.base", ""),
+    }
     // Header counts come from the cached snapshot only (no store reads);
     // subscribes to version only, so ticks do not re-render it.
     const header = (): string => {
@@ -973,9 +1282,7 @@ function Dashboard(props: { initialSessionID?: string }) {
       try {
         const running = snapshotRows.filter((r) => r.status === "running").length
         const rest = Math.max(0, snapshotRows.length - running)
-        return showAll
-          ? `swarm · ${running} running · ${rest} idle/error (a: running only · m: main · r: refresh)`
-          : `swarm · ${running} running · ${rest} idle/error (a: show all · m: main · r: refresh)`
+        return `${running} running · ${rest} idle/error · a: ${showAll ? "running only" : "show all"}`
       } catch (e) {
         return `Swarm header failed: ${errMsg(e)}`
       }
@@ -1005,25 +1312,73 @@ function Dashboard(props: { initialSessionID?: string }) {
     // Chat thunks read ONLY local signals (chatRows/version) + plain cached
     // selection — no store reads, no frame subscription (chat must not
     // re-render on every 200ms spinner tick).
+    const streamerLine = (): string => {
+      version()
+      try {
+        const r = selectedRow()
+        if (!r) return "no session selected"
+        const tag = r.id === mainID ? " · STREAMER" : ""
+        return `${r.title.slice(0, 48)}${tag}`
+      } catch {
+        return "no session"
+      }
+    }
     const chatHeader = (): string => {
       version()
       try {
         const r = selectedRow()
-        if (!r) return "chat · — (m: main · a: all/running)"
-        const mainMark = r.id === mainID ? " · MAIN" : ""
-        const win = chatOffset > 0 ? `older −${chatOffset} (PgDn: latest)` : "last 20"
-        return `chat · ${r.title.slice(0, 60)}${mainMark} (${win}) · m: main · a: ${showAll ? "all" : "running"}`
+        if (!r) return "m: main · a: all/running"
+        const win = chatOffset > 0 ? `older −${chatOffset} · PgDn: latest` : "last 20"
+        return `${win} · a: ${showAll ? "all" : "running"} · m: streamer`
       } catch {
-        return "chat · —"
+        return "chat"
       }
     }
-    const chatLines = (): string => {
+    const sayLine = (): string => {
+      version()
+      try {
+        const r = selectedRow()
+        return `say › press s to message ${r ? r.title.slice(0, 40) : "the selected agent"}`
+      } catch {
+        return "say › press s"
+      }
+    }
+    const roleLabel = (role: string): string =>
+      role === "you" ? "YOU" : role === "tool" ? "TOOL" : role === "system" ? "SYS" : "AGENT"
+    const roleColor = (role: string): any =>
+      role === "you" ? C.info : role === "tool" ? C.warn : role === "system" ? C.faint : C.ok
+    // Styled runs inside ONE <text>: the function child is the reactive
+    // primitive proven in the host. Role labels are colored, message text gets
+    // inline markdown styling. Falls back to a plain string on any error.
+    const chatView = (): any => {
       version()
       try {
         const rows = chatRows()
         if (!selectedID()) return "No session selected."
-        if (rows.length === 0) return "(no messages yet — press r to refresh)"
-        return rows.map((r) => `${r.role.padEnd(6)} ${r.text}`).join("\n")
+        if (rows.length === 0) return "(no messages yet · s: say something · r: refresh)"
+        const nodes: any[] = []
+        rows.forEach((r, i) => {
+          nodes.push(
+            <span style={{ fg: roleColor(r.role), bold: true }}>{roleLabel(r.role).padEnd(5)}</span>,
+          )
+          nodes.push(<span style={{ fg: C.faint }}>│ </span>)
+          for (const seg of mdSegments(r.text)) {
+            nodes.push(
+              <span
+                style={{
+                  fg: seg.code ? C.warn : C.text,
+                  bold: seg.bold,
+                  italic: seg.italic,
+                  dim: seg.code,
+                }}
+              >
+                {seg.text}
+              </span>,
+            )
+          }
+          if (i < rows.length - 1) nodes.push("\n")
+        })
+        return nodes
       } catch (e) {
         return `Chat failed: ${errMsg(e)}`
       }
@@ -1055,22 +1410,72 @@ function Dashboard(props: { initialSessionID?: string }) {
       }
     }
 
-    // Split layout: LEFT (grow 2 ≈ 66%) = selected-session chat (main by
-    // default); RIGHT (grow 1 ≈ 34%) = swarm list on top, activity feed
-    // below. All thunks read only local signals + plain cached vars.
+    // Livestream layout: a LIVE banner on top, the streamer's chat as the
+    // main stage (left), and swarm + activity panels on the right. All thunks
+    // read only local signals + plain cached vars.
     return (
-      <box flexDirection="row" padding={1} gap={1}>
-        <box flexDirection="column" flexGrow={2} gap={1}>
-          <text fg={fg}>{() => chatHeader()}</text>
-          <text fg={fg}>{() => chatLines()}</text>
-          <text fg={fg}>↑/↓ select (chat follows) · Enter open · m main · a all/running · r refresh · PgUp/PgDn scroll · s send message · live.</text>
+      <box flexDirection="column" padding={1} gap={1}>
+        <box flexDirection="row" gap={2} alignItems="center">
+          <text fg={C.live} attributes={ATTR_BOLD}>
+            ● LIVE
+          </text>
+          <text fg={C.text}>{() => streamerLine()}</text>
+          <text fg={C.muted}>{() => header()}</text>
         </box>
-        <box flexDirection="column" flexGrow={1} gap={1}>
-          <text fg={fg}>{() => header()}</text>
-          <text fg={fg}>{() => lines()}</text>
-          <text fg={fg}>{() => feedHeader()}</text>
-          <text fg={fg}>{() => feedLines()}</text>
+        <box flexDirection="row" gap={1} flexGrow={1}>
+          <box
+            flexDirection="column"
+            flexGrow={2}
+            gap={1}
+            padding={1}
+            border
+            borderStyle="rounded"
+            borderColor={C.border}
+            title="chat"
+            titleColor={C.info}
+            backgroundColor={C.raised || undefined}
+            overflow="hidden"
+          >
+            <text fg={C.muted}>{() => chatHeader()}</text>
+            <text fg={C.text}>{() => chatView()}</text>
+            <text fg={C.info}>{() => sayLine()}</text>
+          </box>
+          <box flexDirection="column" flexGrow={1} gap={1}>
+            <box
+              flexDirection="column"
+              gap={1}
+              padding={1}
+              border
+              borderStyle="rounded"
+              borderColor={C.border}
+              title="swarm"
+              titleColor={C.ok}
+              backgroundColor={C.raised || undefined}
+              overflow="hidden"
+            >
+              <text fg={C.text}>{() => lines()}</text>
+            </box>
+            <box
+              flexDirection="column"
+              gap={1}
+              padding={1}
+              border
+              borderStyle="rounded"
+              borderColor={C.border}
+              title="activity"
+              titleColor={C.warn}
+              backgroundColor={C.raised || undefined}
+              overflow="hidden"
+            >
+              <text fg={C.muted}>{() => feedHeader()}</text>
+              <text fg={C.warn}>{() => feedLines()}</text>
+            </box>
+          </box>
         </box>
+        <text fg={C.faint}>
+          ↑/↓ select · Enter/o open · Esc/q back · m streamer · a all/running · r refresh ·
+          PgUp/PgDn · s say
+        </text>
       </box>
     )
   } catch (e) {
@@ -1082,8 +1487,8 @@ function Dashboard(props: { initialSessionID?: string }) {
 // the reactive session stores — see Dashboard for why), refreshed whenever
 // the footer (re)mounts.
 function SwarmSummary() {
-  // usePlugin() must stay INSIDE the try — a throw there is uncatchable
-  // by this component. Whole body guarded.
+  // usePlugin() must stay INSIDE the try: a throw there is uncatchable
+  // by this component. Whole body guarded now.
   try {
     const ctx: any = usePlugin() as any
     let summary = "swarm: —"
@@ -1108,8 +1513,8 @@ export default Plugin.define({
       try {
         const unreg = ctx?.ui?.router?.register?.({
           name: ROUTE_NAME,
-          // No destructure in the signature — ({data}) throws before
-          // Dashboard (and its try/catch) if the host ever calls render() with
+          // No destructure in the signature: ({data}) throws before
+          // Dashboard (and its try/catch) if host ever calls render() with
           // undefined/null. Shape otherwise matches docs exactly.
           render: (arg: any) => <Dashboard initialSessionID={arg?.data?.sessionID} />,
         })
@@ -1209,6 +1614,10 @@ export default Plugin.define({
         safeToast(ctx, `Swarm chat: live updates unavailable (${errMsg(e)}) — press r`, "warning")
       }
 
+      // Keymap layer: dashboard commands are enabled by the mounted signal
+      // (ground truth set in Dashboard's onMount/onCleanup) and are suspended
+      // while our own dialog is open. No router.current() shape guessing.
+      const onDashboard = () => swarmMounted() && !swarmDialogOpen()
       ctx.keymap.layer(() => ({
         mode: "global",
         priority: 10,
@@ -1234,66 +1643,100 @@ export default Plugin.define({
             run: openTabs,
           },
           {
+            id: "swarm.exit",
+            title: "Swarm: back to main session",
+            group: "Swarm",
+            bind: "escape",
+            enabled: onDashboard,
+            run: () => dashboardCtl?.exitToMain(),
+          },
+          {
+            id: "swarm.exit.q",
+            title: "Swarm: back to main session",
+            group: "Swarm",
+            bind: "q",
+            enabled: onDashboard,
+            run: () => dashboardCtl?.exitToMain(),
+          },
+          {
             id: "swarm.row.next",
             title: "Swarm: next row",
+            group: "Swarm",
             bind: "down",
-            enabled: () => isThisRoute(ctx),
+            enabled: onDashboard,
             run: () => dashboardCtl?.next(),
           },
           {
             id: "swarm.row.prev",
             title: "Swarm: previous row",
+            group: "Swarm",
             bind: "up",
-            enabled: () => isThisRoute(ctx),
+            enabled: onDashboard,
             run: () => dashboardCtl?.prev(),
           },
           {
             id: "swarm.row.open",
             title: "Swarm: open selected session",
-            bind: "enter",
-            enabled: () => isThisRoute(ctx),
+            group: "Swarm",
+            // Canonical OpenTUI key name ("enter" is only an alias).
+            bind: "return",
+            enabled: onDashboard,
+            run: () => dashboardCtl?.open(),
+          },
+          {
+            id: "swarm.row.open.o",
+            title: "Swarm: open selected session",
+            group: "Swarm",
+            bind: "o",
+            enabled: onDashboard,
             run: () => dashboardCtl?.open(),
           },
           {
             id: "swarm.row.refresh",
             title: "Swarm: refresh rows",
+            group: "Swarm",
             bind: "r",
-            enabled: () => isThisRoute(ctx),
+            enabled: onDashboard,
             run: () => dashboardCtl?.refresh(),
           },
           {
             id: "swarm.row.toggle-filter",
             title: "Swarm: toggle all / running only",
+            group: "Swarm",
             bind: "a",
-            enabled: () => isThisRoute(ctx),
+            enabled: onDashboard,
             run: () => dashboardCtl?.toggleFilter(),
           },
           {
             id: "swarm.main.go",
             title: "Swarm: select main session",
+            group: "Swarm",
             bind: "m",
-            enabled: () => isThisRoute(ctx),
+            enabled: onDashboard,
             run: () => dashboardCtl?.goMain(),
           },
           {
             id: "swarm.chat.pageup",
             title: "Swarm: scroll chat older",
+            group: "Swarm",
             bind: "pageup",
-            enabled: () => isThisRoute(ctx),
+            enabled: onDashboard,
             run: () => dashboardCtl?.pageUp(),
           },
           {
             id: "swarm.chat.pagedown",
             title: "Swarm: scroll chat newer",
+            group: "Swarm",
             bind: "pagedown",
-            enabled: () => isThisRoute(ctx),
+            enabled: onDashboard,
             run: () => dashboardCtl?.pageDown(),
           },
           {
             id: "swarm.send",
             title: "Swarm: send message to selected session",
+            group: "Swarm",
             bind: "s",
-            enabled: () => isThisRoute(ctx),
+            enabled: onDashboard,
             run: async () => {
               await dashboardCtl?.sendPrompt()
             },
